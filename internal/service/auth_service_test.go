@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mahadiul-hasan/auth-service/internal/auth"
-	"github.com/mahadiul-hasan/auth-service/internal/lockout"
-	"github.com/mahadiul-hasan/auth-service/internal/store"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/auth"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/lockout"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/store"
 )
 
 func newTestService() (*AuthService, *store.MemoryStore, *LogPublisher) {

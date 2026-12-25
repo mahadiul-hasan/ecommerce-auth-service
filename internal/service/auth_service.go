@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mahadiul-hasan/auth-service/internal/auth"
-	"github.com/mahadiul-hasan/auth-service/internal/domain"
-	"github.com/mahadiul-hasan/auth-service/internal/lockout"
-	"github.com/mahadiul-hasan/auth-service/internal/store"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/auth"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/domain"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/lockout"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/store"
 )
 
 var (
@@ -54,8 +54,11 @@ type Tokens struct {
 	AccessToken  string
 	RefreshToken string // raw value; goes into the HttpOnly cookie only
 	RefreshTTL   time.Duration
-	User         *domain.User
-	SessionID    string
+	// Unix seconds, for the gRPC TokenPair message.
+	AccessExpiresAt  int64
+	RefreshExpiresAt int64
+	User             *domain.User
+	SessionID        string
 }
 
 // LoginContext carries request metadata used for lockout and sessions.
@@ -78,7 +81,7 @@ func New(store store.Store, issuer *auth.TokenIssuer, locker *lockout.Locker, pu
 	// 10+ failures: publish a security alert for the admin/notification side.
 	locker.OnAlert = func(keys lockout.Keys, failures int) {
 		_ = publisher.Publish(context.Background(), "auth.lockout_alert", map[string]any{
-			"email": keys.Account, "ip": keys.IP, "device_id": keys.Device, "failures": failures,
+			"email": keys.Account, "ip": keys.IP, "deviceId": keys.Device, "failures": failures,
 		})
 	}
 	return s
@@ -93,6 +96,32 @@ func normalizeEmail(email string) string {
 // notification service can email the verification link; only its hash
 // is stored here.
 func (s *AuthService) Register(ctx context.Context, email, name, password string) (*domain.User, error) {
+	return s.createUser(ctx, email, name, password, domain.RoleCustomer)
+}
+
+// RegisterAccount is Register plus an immediate session (the gRPC
+// Register RPC returns an AuthResponse with tokens). Self-registration
+// is customer or seller only; admin roles are granted by an existing
+// admin, never through registration.
+func (s *AuthService) RegisterAccount(ctx context.Context, email, name, password string, role domain.Role, lc LoginContext) (*Tokens, error) {
+	if role == "" {
+		role = domain.RoleCustomer
+	}
+	if role != domain.RoleCustomer && role != domain.RoleSeller {
+		return nil, fmt.Errorf("%w: self-registration is customer or seller only", ErrWeakInput)
+	}
+	user, err := s.createUser(ctx, email, name, password, role)
+	if err != nil {
+		return nil, err
+	}
+	familyID, err := auth.NewID()
+	if err != nil {
+		return nil, err
+	}
+	return s.startSession(ctx, user, familyID, lc)
+}
+
+func (s *AuthService) createUser(ctx context.Context, email, name, password string, role domain.Role) (*domain.User, error) {
 	email = normalizeEmail(email)
 	if !strings.Contains(email, "@") || len(password) < 8 || strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("%w: valid email, name, and a password of 8+ characters are required", ErrWeakInput)
@@ -108,7 +137,7 @@ func (s *AuthService) Register(ctx context.Context, email, name, password string
 	now := s.now()
 	user := &domain.User{
 		ID: id, Email: email, Name: name, PasswordHash: hash,
-		Role: domain.RoleCustomer, CreatedAt: now, UpdatedAt: now,
+		Role: role, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := s.store.CreateUser(ctx, user); err != nil {
 		return nil, err
@@ -122,10 +151,17 @@ func (s *AuthService) Register(ctx context.Context, email, name, password string
 		return nil, err
 	}
 	// Verification email is critical-path: notification service sends it
-	// from its high-priority queue.
+	// from its high-priority queue. Payload keys follow the contract
+	// schema (camelCase). NOTE: master/contracts/events/user.registered.json
+	// does not yet declare verificationToken (additionalProperties: false);
+	// the token must ride this event or no verification email can be sent,
+	// so the schema needs that one field added in the master repo.
+	// Publish is best-effort here (no transactional outbox in this service
+	// yet): the RabbitMQ publisher retries/reconnects, and a failure is
+	// returned by Publish but does not roll back the created account.
 	_ = s.publisher.Publish(ctx, "user.registered", map[string]any{
-		"user_id": user.ID, "email": user.Email, "name": user.Name,
-		"verification_token": verifyToken,
+		"userId": user.ID, "email": user.Email, "fullName": user.Name,
+		"role": string(user.Role), "verificationToken": verifyToken,
 	})
 	return user, nil
 }
@@ -213,7 +249,9 @@ func (s *AuthService) startSession(ctx context.Context, user *domain.User, famil
 	}
 	return &Tokens{
 		AccessToken: access, RefreshToken: rawRefresh, RefreshTTL: ttl,
-		User: user, SessionID: session.ID,
+		AccessExpiresAt:  now.Add(auth.AccessTokenTTL).Unix(),
+		RefreshExpiresAt: now.Add(ttl).Unix(),
+		User:             user, SessionID: session.ID,
 	}, nil
 }
 
@@ -231,7 +269,7 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefresh string, lc LoginCo
 		// Reuse of a rotated/revoked token: possible theft.
 		_ = s.store.RevokeAllUserSessions(ctx, session.UserID, "reuse_detected", now)
 		_ = s.publisher.Publish(ctx, "auth.refresh_token_reuse", map[string]any{
-			"user_id": session.UserID, "family_id": session.FamilyID, "ip": lc.IP,
+			"userId": session.UserID, "familyId": session.FamilyID, "ip": lc.IP,
 		})
 		return nil, ErrTokenReuse
 	}
@@ -273,4 +311,85 @@ func (s *AuthService) ValidateToken(ctx context.Context, accessToken string) (*a
 		return nil, ErrInvalidToken
 	}
 	return claims, nil
+}
+
+// RequestPasswordReset issues a single-use reset token (1 hour) and
+// publishes "user.password_reset_requested" for the notification
+// service's critical lane. It always returns nil for unknown emails so
+// the endpoint cannot be used to enumerate registered addresses.
+func (s *AuthService) RequestPasswordReset(ctx context.Context, email string) error {
+	user, err := s.store.GetUserByEmail(ctx, normalizeEmail(email))
+	if err != nil {
+		return nil // unknown email: same outward answer
+	}
+	rawToken, err := auth.NewOpaqueToken()
+	if err != nil {
+		return err
+	}
+	if err := s.store.CreatePasswordReset(ctx, user.ID, auth.HashToken(rawToken), s.now().Add(time.Hour)); err != nil {
+		return err
+	}
+	_ = s.publisher.Publish(ctx, "user.password_reset_requested", map[string]any{
+		"userId": user.ID, "email": user.Email, "fullName": user.Name,
+		"resetToken": rawToken,
+	})
+	return nil
+}
+
+// ResetPassword consumes a reset token, sets the new password, and
+// revokes every session (a reset usually means the old password leaked).
+func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword string) error {
+	if len(newPassword) < 8 {
+		return fmt.Errorf("%w: password of 8+ characters is required", ErrWeakInput)
+	}
+	userID, err := s.store.ConsumePasswordReset(ctx, auth.HashToken(rawToken), s.now())
+	if err != nil {
+		return ErrInvalidToken
+	}
+	hash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := s.store.UpdatePassword(ctx, userID, hash); err != nil {
+		return err
+	}
+	return s.store.RevokeAllUserSessions(ctx, userID, "password_reset", s.now())
+}
+
+// ChangePassword verifies the current password, sets the new one, and
+// revokes every session, so all devices must sign in again. (The RPC
+// carries no session id, so there is no "keep this device" option.)
+func (s *AuthService) ChangePassword(ctx context.Context, userID, currentPassword, newPassword string) error {
+	if len(newPassword) < 8 {
+		return fmt.Errorf("%w: password of 8+ characters is required", ErrWeakInput)
+	}
+	user, err := s.store.GetUserByID(ctx, userID)
+	if err != nil {
+		return ErrInvalidCredentials
+	}
+	if !auth.CheckPassword(user.PasswordHash, currentPassword) {
+		return ErrInvalidCredentials
+	}
+	hash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := s.store.UpdatePassword(ctx, userID, hash); err != nil {
+		return err
+	}
+	return s.store.RevokeAllUserSessions(ctx, userID, "password_changed", s.now())
+}
+
+// ValidateAccessToken is ValidateToken plus the fresh user record, for
+// the gRPC ValidateToken response (email, name, email_verified).
+func (s *AuthService) ValidateAccessToken(ctx context.Context, accessToken string) (*auth.Claims, *domain.User, error) {
+	claims, err := s.ValidateToken(ctx, accessToken)
+	if err != nil {
+		return nil, nil, err
+	}
+	user, err := s.store.GetUserByID(ctx, claims.Subject)
+	if err != nil {
+		return nil, nil, ErrInvalidToken
+	}
+	return claims, user, nil
 }

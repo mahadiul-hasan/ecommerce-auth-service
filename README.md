@@ -1,14 +1,25 @@
 # Auth Service
 
 Identity and session service for the microservice e-commerce platform.
-Independent Go service: own database, own repo, talks to other services
-over gRPC (`ValidateToken`, `RevokeUserSessions` — contract in the master
-repo at `contracts/auth.proto`) and domain events (`user.registered`,
-`auth.lockout_alert`, `auth.refresh_token_reuse`).
+Independent Go service: own database, own repo
+(`github.com/mahadiul-hasan/ecommerce-auth-service`), talks to other
+services over gRPC (all 9 `platform.v1` AuthService RPCs on `:50051`;
+vendored contract in `contracts/`, generated code committed in
+`internal/gen/platformv1/`) and domain events (`user.registered`,
+`user.password_reset_requested`, `auth.lockout_alert`,
+`auth.refresh_token_reuse`) published to RabbitMQ exchange
+`platform.events` when `RABBITMQ_URL` is set.
 
 ## What it does
 
-- **Register / login / refresh / logout / validate** over HTTP + gRPC skeleton.
+- **Register / login / refresh / logout / validate / verify-email /
+  password reset / change password** over HTTP (subset) + gRPC (all).
+  gRPC Register self-registers customer or seller only and returns
+  tokens; lockout maps to `ResourceExhausted` + `x-retry-after-seconds`
+  trailer. Caller identity metadata: `x-user-id`, `x-permissions`,
+  `x-store-ids`, `x-roles` (ChangePassword enforces the match).
+  `AuthUser.store_ids` is always empty here — store membership lives
+  in store-service; the gateway fills store scope from there.
 - **Passwords**: bcrypt (cost 12). Login runs a bcrypt comparison even for
   unknown emails so timing does not reveal registered addresses.
 - **Access token**: JWT (HS256), 15-minute lifetime, carries `sub`, `role`,
@@ -32,7 +43,16 @@ repo at `contracts/auth.proto`) and domain events (`user.registered`,
 - **Email verification**: token issued at registration (hash stored, 24h
   expiry); the raw token rides the `user.registered` event so the
   notification service can send the verification email from its
-  high-priority queue.
+  high-priority queue. (The master event schema does not declare
+  `verificationToken` yet — it needs that one field added.)
+- **Password reset/change**: reset token hash stored, 1h expiry,
+  single-use (`migrations/0002_password_resets.sql`); reset/change
+  revoke all sessions. Reset requests never reveal whether an email
+  is registered.
+- **Events**: envelope `{eventId, eventType, occurredAt, version,
+  producer, payload}`, routing key = event type, persistent messages,
+  lazy dial + reconnect. No transactional outbox yet: publishing is
+  best-effort and an event during a broker outage is logged/dropped.
 - **RBAC**: roles `customer`, `seller`, `store_staff`, `admin`,
   `super_admin` with `resource:action` permissions (seed matrix in
   `internal/domain`, persisted in `roles`/`permissions`/`role_permissions`).
@@ -42,25 +62,38 @@ repo at `contracts/auth.proto`) and domain events (`user.registered`,
 ## Layout
 
 ```
-cmd/server/          entrypoint: HTTP server + gRPC service construction
+cmd/server/          entrypoint: HTTP server + gRPC server + event publisher
+contracts/           vendored auth.proto/common.proto + regeneration guide
+internal/gen/        generated platform.v1 Go code (committed; no protoc to build)
+internal/events/     RabbitMQ publisher (platform.events envelope)
 internal/domain/     User, Role, Permission, Session models + RBAC matrix
 internal/auth/       bcrypt, JWT issue/verify, refresh tokens, cookies
 internal/lockout/    gradual lockout policy + counter store (memory; Redis next)
 internal/store/      Store interface, Postgres (pgx) + in-memory implementations
 internal/service/    register/login/refresh/logout/validate business logic
 internal/httpapi/    HTTP handlers
-internal/grpcapi/    gRPC contract as a Go interface + implementation
-                     (generated stubs from master/contracts/auth.proto plug in here)
+internal/grpcapi/    real platform.v1 AuthServiceServer implementation
 migrations/          0001_init.sql — users, roles, permissions, sessions,
                      email_verifications, login_attempts
+                     0002_password_resets.sql — password-reset tokens
 ```
 
 ## Run locally
 
 ```bash
-cp .env.example .env   # set JWT_SECRET (32+ chars); DATABASE_URL optional for dev
+cp .env.example .env   # set JWT_SECRET (32+ chars); DATABASE_URL/RABBITMQ_URL optional for dev
 export $(cat .env | xargs)
+go run ./cmd/server    # HTTP :8081, gRPC :50051
+```
+
+Windows PowerShell (after installing Go from https://go.dev/dl):
+
+```powershell
+$env:JWT_SECRET = "change-me-at-least-32-characters-long"
 go run ./cmd/server
+# in another terminal, live gRPC smoke test against the running server:
+$env:AUTH_GRPC_ADDR = "localhost:50051"
+go test ./internal/grpcapi/ -run TestLiveGRPCSmoke -v
 ```
 
 Without `DATABASE_URL` the service uses the in-memory store (dev only,
@@ -81,16 +114,19 @@ go test ./...
 
 Tests cover the lockout schedule/escalation/reset, per-level independence,
 alert threshold, refresh rotation + reuse detection, device-limit eviction,
-logout revocation, and JWT issue/verify/tamper/expiry.
+logout revocation, JWT issue/verify/tamper/expiry, password reset/change,
+the RabbitMQ envelope/routing/reconnect (fake channel, no broker), and the
+full gRPC surface through a real generated client (bufconn; plus the
+env-gated live-TCP smoke test above). No live RabbitMQ/Postgres is needed.
 
 ## Configuration
 
 See `.env.example`. No secrets in code; `JWT_SECRET` and `DATABASE_URL`
 come from the environment.
 
-## Next wiring (Phase 1 follow-ups)
+## Next wiring (follow-ups)
 
-- Generated gRPC stubs from `master/contracts/auth.proto` + real
-  `grpc.Server` on `GRPC_PORT`.
+- Transactional outbox for events (today: direct best-effort publish).
 - Redis implementation of `lockout.CounterStore` for multi-replica counters.
-- RabbitMQ publisher replacing `service.LogPublisher`.
+- Master contracts: replace the `example.com` `go_package` placeholder
+  and add `verificationToken` to the `user.registered` event schema.

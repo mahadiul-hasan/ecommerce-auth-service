@@ -5,17 +5,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mahadiul-hasan/auth-service/internal/domain"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/domain"
 )
 
 // MemoryStore is an in-memory Store for local development and tests.
 // Data is lost on restart; production uses PostgresStore.
 type MemoryStore struct {
-	mu            sync.Mutex
-	usersByID     map[string]*domain.User
-	usersByEmail  map[string]*domain.User
-	sessionsByID  map[string]*domain.Session
-	verifications map[string]*verification // token hash -> record
+	mu             sync.Mutex
+	usersByID      map[string]*domain.User
+	usersByEmail   map[string]*domain.User
+	sessionsByID   map[string]*domain.Session
+	verifications  map[string]*verification // token hash -> record
+	passwordResets map[string]*verification // token hash -> record
 }
 
 type verification struct {
@@ -26,10 +27,11 @@ type verification struct {
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		usersByID:     make(map[string]*domain.User),
-		usersByEmail:  make(map[string]*domain.User),
-		sessionsByID:  make(map[string]*domain.Session),
-		verifications: make(map[string]*verification),
+		usersByID:      make(map[string]*domain.User),
+		usersByEmail:   make(map[string]*domain.User),
+		sessionsByID:   make(map[string]*domain.Session),
+		verifications:  make(map[string]*verification),
+		passwordResets: make(map[string]*verification),
 	}
 }
 
@@ -83,6 +85,18 @@ func (m *MemoryStore) SetEmailVerified(_ context.Context, userID string) error {
 		return ErrNotFound
 	}
 	u.EmailVerified = true
+	u.UpdatedAt = time.Now()
+	return nil
+}
+
+func (m *MemoryStore) UpdatePassword(_ context.Context, userID, passwordHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.usersByID[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.PasswordHash = passwordHash
 	u.UpdatedAt = time.Now()
 	return nil
 }
@@ -172,6 +186,24 @@ func (m *MemoryStore) ConsumeEmailVerification(_ context.Context, tokenHash stri
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	v, ok := m.verifications[tokenHash]
+	if !ok || v.used || now.After(v.expiresAt) {
+		return "", ErrNotFound
+	}
+	v.used = true
+	return v.userID, nil
+}
+
+func (m *MemoryStore) CreatePasswordReset(_ context.Context, userID, tokenHash string, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.passwordResets[tokenHash] = &verification{userID: userID, expiresAt: expiresAt}
+	return nil
+}
+
+func (m *MemoryStore) ConsumePasswordReset(_ context.Context, tokenHash string, now time.Time) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.passwordResets[tokenHash]
 	if !ok || v.used || now.After(v.expiresAt) {
 		return "", ErrNotFound
 	}

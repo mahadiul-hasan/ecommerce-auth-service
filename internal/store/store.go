@@ -10,7 +10,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/mahadiul-hasan/auth-service/internal/domain"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/domain"
 )
 
 var (
@@ -24,6 +24,8 @@ type Store interface {
 	GetUserByEmail(ctx context.Context, email string) (*domain.User, error)
 	GetUserByID(ctx context.Context, id string) (*domain.User, error)
 	SetEmailVerified(ctx context.Context, userID string) error
+	// UpdatePassword replaces the bcrypt hash (password reset/change).
+	UpdatePassword(ctx context.Context, userID, passwordHash string) error
 
 	CreateSession(ctx context.Context, session *domain.Session) error
 	GetSessionByRefreshHash(ctx context.Context, hash string) (*domain.Session, error)
@@ -39,6 +41,12 @@ type Store interface {
 	// ConsumeEmailVerification marks the token used and returns the
 	// user ID. ErrNotFound if unknown, expired, or already used.
 	ConsumeEmailVerification(ctx context.Context, tokenHash string, now time.Time) (string, error)
+
+	// Password-reset tokens are stored hashed, like refresh tokens.
+	CreatePasswordReset(ctx context.Context, userID, tokenHash string, expiresAt time.Time) error
+	// ConsumePasswordReset marks the token used and returns the user ID.
+	// ErrNotFound if unknown, expired, or already used.
+	ConsumePasswordReset(ctx context.Context, tokenHash string, now time.Time) (string, error)
 
 	// RecordLoginAttempt appends to the audit log (login_attempts).
 	RecordLoginAttempt(ctx context.Context, email, ip, deviceID string, success bool, now time.Time) error

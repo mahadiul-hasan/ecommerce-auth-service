@@ -1,0 +1,99 @@
+// Auth service contract — platform.v1
+// Contract-first: services generate code from this file in their own repo.
+// Breaking changes require a new package version (platform.v2).
+syntax = "proto3";
+
+package platform.v1;
+
+import "common.proto";
+
+option go_package = "github.com/mahadiul-hasan/ecommerce-auth-service/internal/gen/platformv1;platformv1";
+
+// Authentication and token lifecycle. Login failures are subject to gradual
+// lockout: after LOGIN_MAX_FAILED_ATTEMPTS failures the account locks, and
+// the lock duration doubles on each subsequent lockout round (capped).
+service AuthService {
+  rpc Register(RegisterRequest) returns (AuthResponse);
+  rpc Login(LoginRequest) returns (AuthResponse);
+  rpc Refresh(RefreshRequest) returns (TokenPair);
+  rpc Logout(LogoutRequest) returns (Empty);
+  rpc ValidateToken(ValidateTokenRequest) returns (ValidateTokenResponse);
+  rpc VerifyEmail(VerifyEmailRequest) returns (Empty);
+  rpc RequestPasswordReset(RequestPasswordResetRequest) returns (Empty);
+  rpc ResetPassword(ResetPasswordRequest) returns (Empty);
+  rpc ChangePassword(ChangePasswordRequest) returns (Empty);
+}
+
+message TokenPair {
+  string access_token = 1;  // short-lived JWT
+  string refresh_token = 2; // rotating, revocable
+  int64 access_token_expires_at = 3;  // unix seconds
+  int64 refresh_token_expires_at = 4; // unix seconds
+}
+
+message AuthUser {
+  string user_id = 1;
+  string email = 2;
+  string full_name = 3;
+  Role role = 4;
+  bool email_verified = 5;
+  repeated string permissions = 6; // "resource:action" names
+  repeated string store_ids = 7;   // stores the user belongs to (scope)
+}
+
+message AuthResponse {
+  AuthUser user = 1;
+  TokenPair tokens = 2;
+}
+
+message RegisterRequest {
+  string email = 1;
+  string password = 2;
+  string full_name = 3;
+  // Self-registration is customer or seller only; admin roles are granted
+  // by an existing admin, never through this RPC.
+  Role requested_role = 4;
+}
+
+message LoginRequest {
+  string email = 1;
+  string password = 2;
+  string ip_address = 3; // for lockout / audit, set by the gateway
+  string user_agent = 4;
+}
+
+message RefreshRequest {
+  string refresh_token = 1;
+}
+
+message LogoutRequest {
+  string refresh_token = 1;
+}
+
+message ValidateTokenRequest {
+  string access_token = 1;
+}
+
+message ValidateTokenResponse {
+  bool valid = 1;
+  AuthUser user = 2; // present only when valid
+}
+
+message VerifyEmailRequest {
+  string token = 1;
+}
+
+message RequestPasswordResetRequest {
+  string email = 1;
+}
+
+message ResetPasswordRequest {
+  string token = 1;
+  string new_password = 2;
+}
+
+message ChangePasswordRequest {
+  string user_id = 1;
+  string current_password = 2;
+  string new_password = 3;
+}

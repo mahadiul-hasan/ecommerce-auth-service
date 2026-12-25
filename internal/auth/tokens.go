@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"time"
 
-	"github.com/mahadiul-hasan/auth-service/internal/domain"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/domain"
 )
 
 // RefreshTokenTTL returns how long a refresh token (session) lives:

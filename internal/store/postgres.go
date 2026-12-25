@@ -9,7 +9,7 @@ import (
 	// pgx driver for database/sql; registered as "pgx".
 	_ "github.com/jackc/pgx/v5/stdlib"
 
-	"github.com/mahadiul-hasan/auth-service/internal/domain"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/domain"
 )
 
 // PostgresStore is the production Store. Every query below is
@@ -94,6 +94,19 @@ func (s *PostgresStore) SetEmailVerified(ctx context.Context, userID string) err
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE users SET email_verified = TRUE, updated_at = now() WHERE id = $1`, userID)
 	return err
+}
+
+func (s *PostgresStore) UpdatePassword(ctx context.Context, userID, passwordHash string) error {
+	tag, err := s.db.ExecContext(ctx, `
+		UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1`,
+		userID, passwordHash)
+	if err != nil {
+		return err
+	}
+	if n, _ := tag.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 const sessionColumns = `id, user_id, family_id, refresh_token_hash, device_id,
@@ -200,4 +213,23 @@ func (s *PostgresStore) RecordLoginAttempt(ctx context.Context, email, ip, devic
 		INSERT INTO login_attempts (email, ip_address, device_id, success, created_at)
 		VALUES ($1, $2, $3, $4, $5)`, email, ip, deviceID, success, now)
 	return err
+}
+
+func (s *PostgresStore) CreatePasswordReset(ctx context.Context, userID, tokenHash string, expiresAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO password_resets (user_id, token_hash, expires_at)
+		VALUES ($1, $2, $3)`, userID, tokenHash, expiresAt)
+	return err
+}
+
+func (s *PostgresStore) ConsumePasswordReset(ctx context.Context, tokenHash string, now time.Time) (string, error) {
+	var userID string
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE password_resets SET used_at = $2
+		WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2
+		RETURNING user_id`, tokenHash, now).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return userID, err
 }

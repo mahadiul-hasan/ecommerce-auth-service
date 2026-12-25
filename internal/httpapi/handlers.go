@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mahadiul-hasan/auth-service/internal/auth"
-	"github.com/mahadiul-hasan/auth-service/internal/service"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/auth"
+	"github.com/mahadiul-hasan/ecommerce-auth-service/internal/service"
 )
 
 type Handler struct {
